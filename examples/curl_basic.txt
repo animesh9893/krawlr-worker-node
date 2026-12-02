@@ -1,0 +1,1 @@
+curl 'https://httpbin.org/json' -H 'Accept: application/json'

@@ -1,0 +1,27 @@
+# systemd unit for running a worker directly on a VPS (without Docker).
+#   sudo useradd --system --create-home krawlr
+#   sudo -u krawlr git clone <this repo> /opt/krawlr-worker-node
+#   sudo -u krawlr python3 -m venv /opt/krawlr-worker-node/.venv
+#   sudo -u krawlr /opt/krawlr-worker-node/.venv/bin/pip install -r /opt/krawlr-worker-node/requirements.txt
+#   sudo cp .env.example /etc/krawlr-worker.env && sudo chmod 600 /etc/krawlr-worker.env   (fill it in)
+#   sudo cp deploy/krawlr-worker.service /etc/systemd/system/ && sudo systemctl enable --now krawlr-worker
+[Unit]
+Description=Krawlr worker node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=krawlr
+WorkingDirectory=/opt/krawlr-worker-node
+EnvironmentFile=/etc/krawlr-worker.env
+ExecStart=/opt/krawlr-worker-node/.venv/bin/python runner.py
+Restart=always
+RestartSec=10
+KillSignal=SIGTERM
+TimeoutStopSec=600
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

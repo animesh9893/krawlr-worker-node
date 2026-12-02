@@ -1,0 +1,70 @@
+# Bounded Krawlr worker on GitHub Actions.
+#
+# Intended for low-volume, scheduled jobs in a repository you own. Each run drains the queue for
+# at most `max_runtime_minutes` and then exits; there is deliberately no self-re-dispatch loop and
+# no multi-account fan-out (GitHub's terms restrict Actions to project-related workloads).
+# For continuous throughput run the Docker worker on a VPS instead (see README).
+#
+# Setup (repo Settings -> Secrets and variables -> Actions):
+#   secret   KRAWLR_WORKER_KEY     per-worker key from the admin portal
+#   secret   KRAWLR_PROXY          (optional) egress proxy for task traffic
+#   variable KRAWLR_API_URL        e.g. https://api.krawlr.xyz
+#   variable KRAWLR_CRON_ENABLED   "true" to enable the schedule below (manual runs always work)
+name: krawlr-worker
+
+on:
+  workflow_dispatch:
+    inputs:
+      max_runtime_minutes:
+        description: "Stop leasing new jobs after N minutes"
+        default: "25"
+      max_jobs:
+        description: "Stop after N jobs (0 = unlimited)"
+        default: "0"
+  schedule:
+    - cron: "*/30 * * * *"
+
+concurrency:
+  group: krawlr-worker
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  work:
+    if: github.event_name == 'workflow_dispatch' || vars.KRAWLR_CRON_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Restore task virtualenv cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/krawlr/venvs
+          key: krawlr-venvs-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: krawlr-venvs-${{ runner.os }}-
+
+      - name: Install runner
+        run: pip install -r requirements.txt
+
+      - name: Run worker
+        env:
+          KRAWLR_API_URL: ${{ vars.KRAWLR_API_URL }}
+          KRAWLR_WORKER_KEY: ${{ secrets.KRAWLR_WORKER_KEY }}
+          KRAWLR_PROXY: ${{ secrets.KRAWLR_PROXY }}
+          KRAWLR_WORKER_TYPE: github-actions
+          KRAWLR_WORKER_ID: gha-${{ github.repository_owner }}-${{ github.run_id }}
+          KRAWLR_VERBOSE: "0"   # task output goes to the control plane, never to public logs
+          MAX_MINUTES: ${{ inputs.max_runtime_minutes || '25' }}
+          MAX_JOBS: ${{ inputs.max_jobs || '0' }}
+        run: |
+          python runner.py \
+            --max-runtime "$(( MAX_MINUTES * 60 ))" \
+            --max-jobs "$MAX_JOBS" \
+            --idle-exit 300

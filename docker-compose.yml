@@ -1,0 +1,17 @@
+# Run one or more workers on a VPS:  docker compose up -d --scale worker=3
+# Each replica can use a different egress by running separate compose projects with their own .env.
+services:
+  worker:
+    build: .
+    image: krawlr-worker:latest
+    env_file: .env
+    restart: unless-stopped
+    volumes:
+      - venv-cache:/cache
+    stop_grace_period: 10m   # let an in-flight job finish on `docker compose down`
+    deploy:
+      resources:
+        limits:
+          memory: 2g
+volumes:
+  venv-cache:
