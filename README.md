@@ -52,9 +52,32 @@ minutes (default 25), exits after 5 idle minutes, and caches task virtualenvs be
 3. Start it from **Actions → krawlr-worker → Run workflow**. To also run it on the 30-minute
    schedule, set the repo variable `KRAWLR_CRON_ENABLED=true`.
 
-Keep this in a private repo you own, and use it for project-related, modest workloads. GitHub's
-terms don't allow general-purpose compute or running one workload across several accounts. For
-continuous scraping, use the VPS option.
+### Running from a fork
+
+This repo is public and contains no secrets, so another account can fork it and run the
+same workflow:
+
+1. Fork the repo.
+2. In the fork, open the **Actions** tab and click **I understand my workflows, go ahead and
+   enable them**. GitHub disables workflows on forks until you do this.
+3. In the portal, create a **separate worker key** for this fork (type `github-actions`). Add it
+   to the fork as the secret `KRAWLR_WORKER_KEY`, and set the variable `KRAWLR_API_URL`.
+4. Start a run from **Actions → krawlr-worker → Run workflow**. To also run on the schedule, set
+   the variable `KRAWLR_CRON_ENABLED=true`. GitHub may only run a fork's schedule after the fork's
+   workflows are enabled.
+
+Each fork shows up in the portal as `gha-<owner>-<run_id>`, under its own key, so you can revoke
+one fork without affecting the others. If the variable or secret is missing, the run fails at once
+with a clear error.
+
+Notes:
+
+- Every run is bounded (25 min by default), and nothing re-triggers itself.
+- Logs of a public repo are public. Keep `KRAWLR_VERBOSE` off. Task output goes only to the
+  control plane.
+- GitHub's Actions terms still apply to every account that runs this. Make sure your use is
+  covered before running it at volume. For continuous scraping, the VPS option is cheaper and
+  more reliable.
 
 ## Local development
 

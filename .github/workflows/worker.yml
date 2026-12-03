@@ -1,8 +1,9 @@
 # Bounded Krawlr worker on GitHub Actions.
 #
-# Intended for low-volume, scheduled jobs in a repository you own. Each run drains the queue for
-# at most `max_runtime_minutes` and then exits; there is deliberately no self-re-dispatch loop and
-# no multi-account fan-out (GitHub's terms restrict Actions to project-related workloads).
+# Each run drains the queue for at most `max_runtime_minutes` and then exits. There is
+# deliberately no self-re-dispatch loop. Works the same in this repo or in a fork: every repo
+# (fork) uses its own secrets, so give each one its own worker key and revoke it individually.
+# Check GitHub's Actions terms for your accounts before running this at volume.
 # For continuous throughput run the Docker worker on a VPS instead (see README).
 #
 # Setup (repo Settings -> Secrets and variables -> Actions):
@@ -37,6 +38,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
+      - name: Check configuration
+        env:
+          API_URL: ${{ vars.KRAWLR_API_URL }}
+          HAS_KEY: ${{ secrets.KRAWLR_WORKER_KEY != '' }}
+        run: |
+          if [ -z "$API_URL" ] || [ "$HAS_KEY" != "true" ]; then
+            echo "::error::Set the KRAWLR_API_URL variable and the KRAWLR_WORKER_KEY secret in Settings -> Secrets and variables -> Actions"
+            exit 1
+          fi
+
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
