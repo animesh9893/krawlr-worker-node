@@ -130,7 +130,10 @@ failure. Return `http_status: 429` with `retry_after_seconds` to trigger a domai
 flags aren't allowed in the payload. The resulting record contains the URL, status code, content
 type, size, SHA-256 and body. Bodies over 256 KB, or binary bodies, are uploaded as blobs instead.
 
-See `examples/` for working payloads.
+See `examples/` for working payloads. `examples/moneycontrol_news.py` is a full example:
+Moneycontrol headlines from Google News RSS, standard library only. Run it with `--validate` to
+check the source (HTTP status, feed shape, required fields, duplicates) before adding it as a
+task. Use `guid` as the app's unique key.
 
 ## Security notes
 
