@@ -1,11 +1,29 @@
-# Run one or more workers on a VPS:  docker compose up -d --scale worker=3
+# Always-on worker node + Tor proxy for this machine (or any VPS):
+#   cp .env.example .env     # set KRAWLR_API_URL and KRAWLR_WORKER_KEY
+#   docker compose up -d --build
+# Scale out:  docker compose up -d --scale worker=3     (all replicas share the one Tor container)
 # Each replica can use a different egress by running separate compose projects with their own .env.
 services:
+  tor:
+    build: ./tor
+    image: krawlr-tor:latest
+    container_name: krawlr-tor
+    restart: unless-stopped
+    # No published port: only containers on this compose network (the workers) can reach it.
+    mem_limit: 256m
+
   worker:
     build: .
     image: krawlr-worker:latest
     env_file: .env
-    restart: unless-stopped
+    environment:
+      # Setting this makes the worker advertise Tor, so tasks with "Use Tor" ticked are leased to it.
+      # Remove the line (or run a worker elsewhere) and those tasks simply wait for a Tor worker.
+      KRAWLR_TOR_PROXY: socks5h://tor:9050
+    depends_on:
+      tor:
+        condition: service_healthy
+    restart: unless-stopped     # with Docker enabled at boot, the worker runs 24/7 and idles while the queue is empty
     volumes:
       - venv-cache:/cache
     stop_grace_period: 10m   # let an in-flight job finish on `docker compose down`

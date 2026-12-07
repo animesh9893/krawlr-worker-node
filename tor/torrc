@@ -1,0 +1,4 @@
+SocksPort 0.0.0.0:9050
+# Container-only: not published on the host; only workers on the compose network can reach it
+DataDirectory /tmp/tor
+Log notice stdout

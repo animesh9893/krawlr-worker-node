@@ -19,6 +19,7 @@ logs show nothing but job IDs and outcomes.
 | Option | Good for | Notes |
 |---|---|---|
 | **VPS + Docker** (recommended) | Continuous throughput | `docker compose up -d --scale worker=3`. Several small VPSes in different regions give real IP diversity. |
+| **Always-on worker on your own machine** | 24/7 queue draining, plus Tor | `docker compose up -d --build` starts a worker **and** a Tor proxy. See [Always-on worker and Tor](#always-on-worker-and-tor). |
 | **VPS + egress proxy** | Sites that rate-limit per IP | Set `KRAWLR_PROXY` to a residential or datacenter proxy. It only applies to task traffic, never to control-plane calls. |
 | **GitHub Actions** | Low-volume scheduled jobs | Bounded runs (default 25 min), in a repo you own. See below. |
 | **Your laptop** | Developing and debugging tasks | Uses a Local Dev Token from the portal. |
@@ -39,7 +40,58 @@ docker compose logs -f
 To run without Docker, use `deploy/krawlr-worker.service` (systemd). The setup steps are in the
 comments at the top of that file.
 
+## Always-on worker and Tor
+
+`docker-compose.yml` runs two services:
+
+| Service | What it is |
+|---|---|
+| `worker` | The runner, with `restart: unless-stopped`. It polls the control plane all day, backing off to one poll every `KRAWLR_POLL_MAX_INTERVAL` seconds (30 by default) while the queue is empty, and starts a job the moment one appears. New pipelines need nothing here: add a task in the portal and this worker picks it up. |
+| `tor` (`krawlr-tor`) | A Tor SOCKS5 proxy built from `tor/` (same recipe as Jobumble's `job-pipeline-tor`). It publishes **no host port**: only workers on the compose network reach it at `socks5h://tor:9050`. |
+
+```bash
+cp .env.example .env     # set KRAWLR_API_URL and KRAWLR_WORKER_KEY (Portal -> Workers -> New worker key, type "docker")
+docker compose up -d --build
+docker compose logs -f worker      # "worker <id> (docker) -> https://api.krawlr.xyz +tor"
+```
+
+To make it run after a reboot, keep the Docker service enabled (`sudo systemctl enable docker`). The
+`restart: unless-stopped` policy then brings both containers back. Run `docker compose up -d --scale worker=3`
+for more parallel jobs; every replica shares the one Tor container.
+
+### Use Tor (per task)
+
+In the portal's task editor, **Priority & limits -> Network -> Use Tor** (API field `use_tor`).
+
+- **On:** only workers started with `KRAWLR_TOR_PROXY` can lease the task. The worker points the payload's
+  `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` at Tor, so `requests` and `curl` go out through it with remote DNS
+  (`socks5h`). The runner adds `PySocks` to the task's virtualenv automatically. Other HTTP libraries need their own
+  SOCKS support (for example `httpx[socks]`).
+- **Off (default):** the task runs on any worker, with `KRAWLR_PROXY` if one is set, or direct.
+- **Queueing, priority, retries, backoff, per-domain pacing and 429 cooldowns work exactly the same.** The only
+  difference is who may lease the job. If no Tor worker is online, a Tor task stays `pending` and non-Tor tasks keep
+  flowing past it. It runs as soon as a Tor worker polls.
+- **Each attempt gets its own Tor circuit.** The runner logs in to the proxy with a name made from the job id and
+  attempt number, and Tor gives each name its own circuit. A retry therefore leaves a blocked exit IP behind and
+  gets a fresh one.
+- GitHub Actions workers have no `KRAWLR_TOR_PROXY`, so they never take Tor tasks. Only workers that can reach a Tor
+  proxy (like the compose stack above) do.
+- Tor exit IPs are public and some sites block them, and Tor is slower than a direct connection. Turn it on only for
+  hosts that need it (Jobumble uses it for Lever only).
+
+Check it works without the portal:
+
+```bash
+docker exec krawlr-tor curl -s --socks5-hostname 127.0.0.1:9050 https://check.torproject.org/api/ip   # {"IsTor":true,...}
+```
+
 ## GitHub Actions
+
+GitHub Actions is **not** an always-on option, by design: a run is bounded (25 minutes by default), exits after
+5 idle minutes, and starts only when you press **Run workflow** or when the 30-minute schedule fires. The schedule runs
+only if the repo variable `KRAWLR_CRON_ENABLED=true` is set (otherwise the run shows as "skipped"), GitHub does not
+guarantee the exact start time, and a fork's schedule may be paused after a period without activity. Use Actions for
+bursts and extra IPs, and the always-on worker above for continuous work.
 
 `.github/workflows/worker.yml` runs a **bounded** worker. It drains the queue for at most N
 minutes (default 25), exits after 5 idle minutes, and caches task virtualenvs between runs.
@@ -101,6 +153,7 @@ Every setting is an environment variable (see `.env.example`). Most can also be 
 | `KRAWLR_WORKER_TYPE` | `--worker-type` | `generic` | Grouping label in analytics |
 | `KRAWLR_WORKER_ID` | `--worker-id` | `<type>-<host>-<rand>` | |
 | `KRAWLR_PROXY` | | | Egress proxy for task traffic only |
+| `KRAWLR_TOR_PROXY` | | | Tor SOCKS proxy (`socks5h://tor:9050`). Makes this worker advertise Tor and run `use_tor` tasks through it. Set by `docker-compose.yml` |
 | `KRAWLR_POLL_INTERVAL` | `--poll-interval` | `10` | Seconds between polls when the queue is empty |
 | `KRAWLR_MAX_RUNTIME` | `--max-runtime` | `0` (∞) | Stop leasing before this budget runs out. Only jobs whose timeout fits are leased |
 | `KRAWLR_MAX_JOBS` | `--max-jobs` | `0` (∞) | |
@@ -134,6 +187,45 @@ See `examples/` for working payloads. `examples/moneycontrol_news.py` is a full 
 Moneycontrol headlines from Google News RSS, standard library only. Run it with `--validate` to
 check the source (HTTP status, feed shape, required fields, duplicates) before adding it as a
 task. Use `guid` as the app's unique key.
+
+## Job parameters
+
+A task fed by a **feeder** (see the control plane README) runs once per work unit, and the unit's parameters arrive as
+environment variables, after the task's own `env_vars`, for example `BOARDS=acme,foo`. Names starting with `KRAWLR_` are
+reserved and can never be overridden. Workers report their `VERSION` (1.1.0 added params); the control plane does not
+hand param jobs to older workers.
+
+## Feeding Jobumble
+
+`examples/jobumble_feed.py` is the payload behind the `jobumble-feed` tasks. It stays thin on purpose: it fetches with
+per-host pacing and returns the **raw** answers of the ATS APIs; Jobumble's receiver maps them with its own connector code,
+so the result matches Jobumble's own scraper exactly.
+
+| Environment | Meaning |
+|---|---|
+| `ATS` | `greenhouse`, `ashby` or `lever` |
+| `KIND` | `boards` (scan boards) or `forms` (capture application forms) |
+| `BOARDS` | comma separated board tokens (`KIND=boards`) |
+| `JOBS` | comma separated `board_token:external_id` (`KIND=forms`) |
+
+| Record `kind` | Fields |
+|---|---|
+| `job_raw` | `ats`, `board_token`, `raw` (one posting exactly as the board API returned it), `fp` (fingerprint of `raw`), `company_name` |
+| `board` | `ats`, `board_token`, `open_ids` (every open id) or `error` (`not_found`, `rate_limited`). Sent last for each board; it closes jobs that disappeared and re-schedules the board in Jobumble |
+| `form_raw` | `ats`, `board_token`, `external_id`, `raw` (Greenhouse: posting JSON with questions; Ashby: the `jobPosting` object; Lever: `{posting, apply_html}`), or `gone: true`, or `error` |
+
+Every record has a `key` containing the fingerprint, so an unchanged listing is dropped by Krawlr's dedup and never delivered
+twice. If most of a unit is rate limited the payload returns HTTP 429 with `retry_after_seconds`, which makes Krawlr back off
+that domain. A unit is capped at 4,800 records (Krawlr cuts submissions at 5,000); boards that do not fit are left for the
+next lease. The payload prints counts only, so public CI logs show nothing about the data.
+
+The older record kinds `job`, `form` (already normalised by the scraper) are still accepted by Jobumble's receiver.
+
+## GitHub node notes
+
+The workflow runs the code of the repository (or fork) it lives in. A feeder task needs `runner.py` 1.1.0, so push the
+worker changes to that repository before relying on GitHub nodes; until then they never lease param jobs. Tor tasks
+(Lever) only run on workers with `KRAWLR_TOR_PROXY`, so GitHub nodes take the Greenhouse and Ashby tasks.
 
 ## Security notes
 

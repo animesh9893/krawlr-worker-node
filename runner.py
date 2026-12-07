@@ -46,7 +46,7 @@ from typing import Any
 
 import requests
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"          # 1.1.0: job params (feeder), Tor
 OUTPUT_LIMIT = 64 * 1024
 INLINE_BODY_LIMIT = 256 * 1024
 EX_TEMPFAIL = 75
@@ -82,7 +82,12 @@ class Config:
         default_id = f"{self.worker_type}-{socket.gethostname()}-{secrets.token_hex(3)}"
         self.worker_id = args.worker_id or os.environ.get("KRAWLR_WORKER_ID") or default_id
         self.proxy = os.environ.get("KRAWLR_PROXY") or None
+        # Tor SOCKS proxy (e.g. socks5h://tor:9050). Setting it makes this worker advertise Tor to the control
+        # plane, which then hands it tasks that have "Use Tor" on (and only workers with Tor get those).
+        self.tor_proxy = os.environ.get("KRAWLR_TOR_PROXY") or None
         self.poll_interval = args.poll_interval if args.poll_interval is not None else env_int("KRAWLR_POLL_INTERVAL", 10)
+        # While the queue stays empty the wait between polls grows up to this many seconds (resets on a job).
+        self.poll_max_interval = max(self.poll_interval, env_int("KRAWLR_POLL_MAX_INTERVAL", 30))
         self.max_runtime = args.max_runtime if args.max_runtime is not None else env_int("KRAWLR_MAX_RUNTIME", 0)
         self.max_jobs = args.max_jobs if args.max_jobs is not None else env_int("KRAWLR_MAX_JOBS", 0)
         self.idle_exit = args.idle_exit if args.idle_exit is not None else env_int("KRAWLR_IDLE_EXIT", 0)
@@ -115,7 +120,8 @@ class Api:
 
     def lease(self, max_timeout: int | None) -> dict[str, Any] | None:
         body: dict[str, Any] = {"worker_id": self.cfg.worker_id, "worker_type": self.cfg.worker_type,
-                                "hostname": socket.gethostname(), "version": VERSION, "supports": self.cfg.supports}
+                                "hostname": socket.gethostname(), "version": VERSION, "supports": self.cfg.supports,
+                "tor": bool(self.cfg.tor_proxy)}
         if max_timeout:
             body["max_timeout_seconds"] = max(10, max_timeout)
         r = self.s.post(self._url("/api/v1/workers/lease"), json=body, timeout=30)
@@ -236,9 +242,19 @@ class Heartbeat(threading.Thread):
                 return
 
 
+def tor_proxy_for(base: str, job_id: str, attempt: int = 1) -> str:
+    """One Tor circuit per job attempt: Tor isolates streams by SOCKS username, so each attempt logs in with its
+    own name. A retry therefore leaves a blocked exit IP behind and gets a fresh one."""
+    scheme, _, rest = base.partition("://")
+    rest = rest.rsplit("@", 1)[-1]
+    return f"{scheme}://kr{job_id[-12:]}a{attempt}:x@{rest}"
+
+
 def task_env(cfg: Config, job: dict[str, Any], workdir: Path) -> dict[str, str]:
     env = {k: os.environ[k] for k in SAFE_PARENT_ENV if k in os.environ}
     env.update({k: str(v) for k, v in (job["task"].get("env_vars") or {}).items()})
+    # per-job parameters handed out by a feeder (for example the boards to scan); the reserved names stay ours
+    env.update({k: str(v) for k, v in (job["task"].get("params") or {}).items() if not k.startswith("KRAWLR_")})
     env.update({
         "KRAWLR_OUTPUT": str(workdir / "output.json"),
         "KRAWLR_BLOB_DIR": str(workdir / "blobs"),
@@ -249,9 +265,14 @@ def task_env(cfg: Config, job: dict[str, Any], workdir: Path) -> dict[str, str]:
         "TMPDIR": str(workdir / "tmp"),
         "PYTHONUNBUFFERED": "1",
     })
-    if cfg.proxy:
+    proxy = cfg.proxy
+    if job["task"].get("use_tor"):
+        if not cfg.tor_proxy:
+            raise RuntimeError("task needs Tor but this worker has no KRAWLR_TOR_PROXY")
+        proxy = tor_proxy_for(cfg.tor_proxy, job.get("job_id", "local"), int(job.get("attempt", 1)))
+    if proxy:
         for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY"):
-            env[k] = cfg.proxy
+            env[k] = proxy
     return env
 
 
@@ -339,7 +360,10 @@ def execute(cfg: Config, job: dict[str, Any]) -> dict[str, Any]:
         env = task_env(cfg, job, workdir)
         timeout = int(task.get("timeout_seconds", 600))
         if task["task_type"] == "python":
-            python = ensure_venv(cfg, task.get("requirements") or [])
+            reqs = list(task.get("requirements") or [])
+            if task.get("use_tor") and not any(r.lower().startswith("pysocks") for r in reqs):
+                reqs.append("PySocks")        # lets requests use the socks5h:// proxy from the environment
+            python = ensure_venv(cfg, reqs)
             script = workdir / "task.py"
             script.write_text(task["code"])
             remaining = max(5, timeout - int(time.monotonic() - started))
@@ -453,10 +477,11 @@ class Runner:
 
     def loop(self) -> int:
         log(f"worker {self.cfg.worker_id} ({self.cfg.worker_type}) -> {self.cfg.api_url}"
-            + (" via proxy" if self.cfg.proxy else ""))
+            + (" via proxy" if self.cfg.proxy else "") + (" +tor" if self.cfg.tor_proxy else ""))
         done = 0
         idle_since = time.monotonic()
         backoff = self.cfg.poll_interval
+        idle_wait = self.cfg.poll_interval
         while not self.stopping:
             rem = self.remaining()
             if rem is not None and rem < 30:
@@ -475,6 +500,7 @@ class Runner:
                 self.handle(job)
                 done += 1
                 idle_since = time.monotonic()
+                idle_wait = self.cfg.poll_interval
                 if self.cfg.once or (self.cfg.max_jobs and done >= self.cfg.max_jobs):
                     break
                 continue
@@ -484,10 +510,11 @@ class Runner:
             if self.cfg.idle_exit and time.monotonic() - idle_since >= self.cfg.idle_exit:
                 log(f"idle for {self.cfg.idle_exit}s; exiting")
                 break
-            for _ in range(self.cfg.poll_interval):
+            for _ in range(idle_wait):
                 if self.stopping:
                     break
                 time.sleep(1)
+            idle_wait = min(idle_wait * 2, self.cfg.poll_max_interval)
         log(f"processed {done} job(s)")
         return 0
 
