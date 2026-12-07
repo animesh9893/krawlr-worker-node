@@ -1,17 +1,27 @@
-# Bounded Krawlr worker on GitHub Actions.
+# Krawlr worker on GitHub Actions.
 #
-# Each run drains the queue for at most `max_runtime_minutes` and then exits. There is
-# deliberately no self-re-dispatch loop. Works the same in this repo or in a fork: every repo
-# (fork) uses its own secrets, so give each one its own worker key and revoke it individually.
-# Check GitHub's Actions terms for your accounts before running this at volume.
-# For continuous throughput run the Docker worker on a VPS instead (see README).
+# Default (bounded): a run drains the queue for at most `max_runtime_minutes` (25), exits after 5 idle minutes,
+# and nothing re-triggers it.
+#
+# Loop mode (always on): set the repository variable KRAWLR_LOOP_ENABLED=true. A run then stays up for 5.5 hours
+# whether or not there is work (polling the queue, backing off to every 30 s), and its last step starts the next
+# run, so a worker is connected all day. The `concurrency` group keeps exactly one run active and at most one
+# waiting. A run that ends in an error does NOT start the next one (no tight failure loops); the schedule below
+# acts as a watchdog and restarts the chain within 30 minutes. KILL SWITCH: set KRAWLR_LOOP_ENABLED to anything
+# else (or delete it) and the chain ends when the current run does; cancel the running run to stop sooner.
+#
+# Works the same in this repo or in a fork: every repo (fork) uses its own secrets, so give each one its own
+# worker key and revoke it individually. Check GitHub's Actions terms for your accounts before leaving this
+# running; for continuous throughput the Docker worker on your own machine or a VPS is the supported option.
 #
 # Setup (repo Settings -> Secrets and variables -> Actions):
 #   secret   KRAWLR_WORKER_KEY     per-worker key from the admin portal
 #   secret   KRAWLR_PROXY          (optional) egress proxy for task traffic
 #   variable KRAWLR_API_URL        e.g. https://api.krawlr.xyz
-#   variable KRAWLR_CRON_ENABLED   "true" to enable the schedule below (manual runs always work)
+#   variable KRAWLR_CRON_ENABLED   "true" to enable the schedule below as bounded runs (manual runs always work)
+#   variable KRAWLR_LOOP_ENABLED   "true" for loop mode (also enables the schedule, as a watchdog)
 name: krawlr-worker
+run-name: krawlr-worker (${{ vars.KRAWLR_LOOP_ENABLED == 'true' && 'loop' || 'bounded' }})
 
 on:
   workflow_dispatch:
@@ -22,6 +32,10 @@ on:
       max_jobs:
         description: "Stop after N jobs (0 = unlimited)"
         default: "0"
+      loop:
+        description: "Stay up 5.5 hours even when idle (one-off; set KRAWLR_LOOP_ENABLED=true to chain runs)"
+        type: boolean
+        default: false
   schedule:
     - cron: "*/30 * * * *"
 
@@ -29,14 +43,14 @@ concurrency:
   group: krawlr-worker
   cancel-in-progress: false
 
-permissions:
-  contents: read
-
 jobs:
   work:
-    if: github.event_name == 'workflow_dispatch' || vars.KRAWLR_CRON_ENABLED == 'true'
+    if: github.event_name == 'workflow_dispatch' || vars.KRAWLR_CRON_ENABLED == 'true' || vars.KRAWLR_LOOP_ENABLED == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 350        # GitHub's limit for a hosted job is 6 hours
+    permissions:
+      contents: read
+      actions: write            # only used by the last step, to start the next run in loop mode
     steps:
       - name: Check configuration
         env:
@@ -64,7 +78,21 @@ jobs:
       - name: Install runner
         run: pip install -r requirements.txt
 
+      - name: Decide mode
+        id: mode
+        env:
+          LOOP_VAR: ${{ vars.KRAWLR_LOOP_ENABLED }}
+          LOOP_INPUT: ${{ inputs.loop }}
+          MINUTES_INPUT: ${{ inputs.max_runtime_minutes }}
+        run: |
+          if [ "$LOOP_VAR" = "true" ] || [ "$LOOP_INPUT" = "true" ]; then
+            { echo "loop=true"; echo "minutes=330"; echo "idle=0"; } >> "$GITHUB_OUTPUT"      # stay up, poll while idle
+          else
+            { echo "loop=false"; echo "minutes=${MINUTES_INPUT:-25}"; echo "idle=300"; } >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Run worker
+        id: worker
         env:
           KRAWLR_API_URL: ${{ vars.KRAWLR_API_URL }}
           KRAWLR_WORKER_KEY: ${{ secrets.KRAWLR_WORKER_KEY }}
@@ -72,10 +100,19 @@ jobs:
           KRAWLR_WORKER_TYPE: github-actions
           KRAWLR_WORKER_ID: gha-${{ github.repository_owner }}-${{ github.run_id }}
           KRAWLR_VERBOSE: "0"   # task output goes to the control plane, never to public logs
-          MAX_MINUTES: ${{ inputs.max_runtime_minutes || '25' }}
+          MAX_MINUTES: ${{ steps.mode.outputs.minutes }}
+          IDLE_EXIT: ${{ steps.mode.outputs.idle }}
           MAX_JOBS: ${{ inputs.max_jobs || '0' }}
         run: |
           python runner.py \
             --max-runtime "$(( MAX_MINUTES * 60 ))" \
             --max-jobs "$MAX_JOBS" \
-            --idle-exit 300
+            --idle-exit "$IDLE_EXIT"
+
+      # Loop mode only: start the next run. Skipped when the worker failed (a bad key must not become a tight loop;
+      # the 30-minute schedule restarts the chain) and when KRAWLR_LOOP_ENABLED is no longer "true" (kill switch).
+      - name: Start the next run
+        if: success() && steps.mode.outputs.loop == 'true' && vars.KRAWLR_LOOP_ENABLED == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run worker.yml --ref "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY"

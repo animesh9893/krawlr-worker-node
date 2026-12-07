@@ -87,14 +87,36 @@ docker exec krawlr-tor curl -s --socks5-hostname 127.0.0.1:9050 https://check.to
 
 ## GitHub Actions
 
-GitHub Actions is **not** an always-on option, by design: a run is bounded (25 minutes by default), exits after
-5 idle minutes, and starts only when you press **Run workflow** or when the 30-minute schedule fires. The schedule runs
-only if the repo variable `KRAWLR_CRON_ENABLED=true` is set (otherwise the run shows as "skipped"), GitHub does not
-guarantee the exact start time, and a fork's schedule may be paused after a period without activity. Use Actions for
-bursts and extra IPs, and the always-on worker above for continuous work.
+By default GitHub Actions is **bounded**: a run is limited to 25 minutes, exits after 5 idle minutes, and starts only when you
+press **Run workflow** or when the 30-minute schedule fires (the schedule runs only if the repo variable
+`KRAWLR_CRON_ENABLED=true` is set, otherwise the run shows as "skipped"). GitHub does not guarantee the exact start time.
 
-`.github/workflows/worker.yml` runs a **bounded** worker. It drains the queue for at most N
-minutes (default 25), exits after 5 idle minutes, and caches task virtualenvs between runs.
+### Loop mode (a worker connected all day)
+
+Set the repository variable **`KRAWLR_LOOP_ENABLED=true`** (Settings -> Secrets and variables -> Actions -> Variables) and start
+the workflow once. Then:
+
+- each run stays up for **5.5 hours** whether or not there is work. While the queue is empty it polls every 10-30 s, and it
+  leases a job the moment one appears (jobs whose timeout fits the remaining time);
+- its **last step starts the next run**, so one worker is connected around the clock. The `concurrency` group keeps one run
+  active and at most one waiting, so workers never pile up;
+- **a run that ends in an error does not start the next one**, so a bad key or a broken release can never become a tight loop.
+  The 30-minute schedule is the watchdog: with loop mode on it runs even without `KRAWLR_CRON_ENABLED`, and starts a run if none
+  is active;
+- **kill switch:** set `KRAWLR_LOOP_ENABLED` to anything but `true` (or delete it). The chain ends when the current run ends
+  (at most 5.5 hours); cancel the running run in the Actions tab to stop it now;
+- a one-off long run without chaining: **Run workflow** with the `loop` box ticked.
+
+Things to know before leaving it on:
+
+- GitHub's Actions terms still apply, and an always-on loop is the kind of use they restrict most. Public repositories do not
+  use up the free minutes, but check the terms for your account. The Docker worker (above) is the supported way to be always on.
+- Each run is a separate workflow run with its own log; the runner prints only job ids and outcomes, so a public repo's logs show
+  nothing about the data. A run also holds a hosted runner for its whole 5.5 hours.
+- The workflow needs `actions: write` for its last step. It is declared in the file; an organisation policy that forces read-only
+  workflow tokens would stop the chain (the watchdog then restarts it every 30 minutes).
+
+### Setup
 
 1. Create a worker key in the portal with type `github-actions`.
 2. In the repo settings, add:
@@ -124,7 +146,7 @@ with a clear error.
 
 Notes:
 
-- Every run is bounded (25 min by default), and nothing re-triggers itself.
+- Without loop mode every run is bounded (25 min by default) and nothing re-triggers itself; loop mode is the only thing that chains runs.
 - Logs of a public repo are public. Keep `KRAWLR_VERBOSE` off. Task output goes only to the
   control plane.
 - GitHub's Actions terms still apply to every account that runs this. Make sure your use is
