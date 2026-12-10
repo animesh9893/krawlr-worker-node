@@ -141,7 +141,12 @@ same workflow:
    workflows are enabled.
 
 Each fork shows up in the portal as `gha-<owner>-<run_id>`, under its own key, so you can revoke
-one fork without affecting the others. If the variable or secret is missing, the run fails at once
+one fork without affecting the others.
+
+**Keep forks in sync.** A fork runs the code of its own `main`, not this repo's. After a worker release, open the fork on
+GitHub and press **Sync fork** (or run `gh repo sync <owner>/krawlr-worker-node` with an account that can push to it). In
+loop mode the next run in the chain picks it up; cancel the running run to switch sooner. The always-on worker in use
+today runs from the fork `proj-berry/krawlr-worker-node`. If the variable or secret is missing, the run fails at once
 with a clear error.
 
 Notes:
@@ -164,7 +169,8 @@ worker, so requirements only need your other libraries (add `patchright==X.Y.Z` 
 - **Network:** leave **Proxy URL** empty to use the worker's own IP (or its `KRAWLR_PROXY`), or enter
   `http://user:password@host:port`. The task's proxy wins. It is applied to every `launch()` and
   `launch_persistent_context()` that does not pass its own `proxy`, and set as `HTTP_PROXY`/`HTTPS_PROXY` for other
-  libraries. It does **not** cover `connect_over_cdp` or `playwright.request` contexts.
+  libraries. For home-egress and Tor tasks the proxy is forced instead (see Home egress). It does **not** cover
+  `connect_over_cdp` or `playwright.request` contexts on ordinary tasks.
 - **SOCKS:** browsers cannot send a SOCKS password; use an HTTP proxy when the proxy needs a login.
 - **Time:** the first job on a fresh runner also installs the browser, so keep the task timeout at a few minutes or more.
 - **Upgrade order:** update the control plane before the workers. An older control plane rejects a worker that
@@ -177,12 +183,33 @@ the worker's IP. Only runners 1.3.0+ with a per-worker key and `KRAWLR_HOME_EGRE
 workflow sets it; the control plane decides whether any are handed out, and it is off until you turn it on in the portal).
 
 - For each such job the lease includes a short-lived session. `egress_bridge.py` starts a proxy on `127.0.0.1` with a
-  random password, and the task gets it as `HTTP(S)_PROXY` and as the browser's launch proxy. Every connection becomes a
-  signed WebSocket to the gateway (`egress.krawlr.xyz`). The session secret stays inside the runner process.
+  random password, and the task gets it as `HTTP(S)_PROXY`, `ALL_PROXY`, `KRAWLR_PROXY_URL` and as the browser's launch
+  proxy, plus `KRAWLR_HOME_EGRESS=1`. Every connection becomes a signed WebSocket to the gateway (`egress.krawlr.xyz`).
+  The session secret stays inside the runner process. **Nothing has to be configured in the task**: the session, the
+  proxy and its password are created per job and thrown away when it ends.
 - **Fail closed.** If the session cannot be opened the job fails. It never falls back to the worker's own IP or `KRAWLR_PROXY`.
 - The bridge is stopped as soon as the task ends, and the control plane closes the session when the result is submitted.
-- Logs show only `home egress closed (N streams, M refused)` and refusal reasons, never destinations.
+- Logs show only `home egress closed (N streams, M refused)`, refusal reasons and gateway connection errors, never
+  destinations.
+- The gateway hostname has several Cloudflare addresses and one can be unreachable from a given network. The bridge
+  tries each with a 4 s timeout and keeps using the one that answered.
 - Needs `websockets` (in `requirements.txt`). See the control plane README for the security model.
+
+**What works in the task, unchanged.** Verified live on 1.3.1 with `requests` (https and plain http) and Patchright +
+Chrome (exit IP and WebRTC candidates = the home IP, even when the script passes `--no-proxy-server`). The other
+browsers use the same launch hook but have not been run through home egress yet.
+
+| In the task | Through home egress? |
+|---|---|
+| `requests`, `httpx`, `urllib`, `pip`-style clients that read `HTTPS_PROXY` | yes, automatically |
+| `aiohttp` | only with `ClientSession(trust_env=True)` or `proxy=os.environ["KRAWLR_PROXY_URL"]` |
+| Playwright / Patchright `launch()` and `launch_persistent_context()` (sync and async, Chromium, Chrome, Firefox, WebKit) | yes, forced: a `proxy=` argument, `--proxy-server` / `--no-proxy-server` flags and Firefox `network.proxy.*` prefs from the script are replaced |
+| `browser.new_context(proxy=...)` / `new_page(proxy=...)` | the `proxy` argument is dropped, so the forced proxy stays |
+| WebRTC in the browser | restricted to the proxy (Chromium `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`, Firefox `media.peerconnection.ice.proxy_only`), so the runner's IP does not leak |
+| `connect()` / `connect_over_cdp()` to a remote browser | refused: a remote browser would not use this proxy |
+| Raw sockets, UDP, DNS lookups made by the script itself | not proxied. Use HTTP(S) clients |
+
+Use Tor tasks get the same forcing for browsers.
 
 ## Local development
 
@@ -228,7 +255,9 @@ time to force it.
   `{"records": [...], "http_status": 200, "retry_after_seconds": null, "status": "success", "error": null}`
 - `KRAWLR_BLOB_DIR`: every file written here is uploaded to the app's blob store
 - `KRAWLR_JOB_ID`, `KRAWLR_APP_ID` and `KRAWLR_ATTEMPT`
-- `HTTP(S)_PROXY`, when the worker has a proxy configured
+- `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `KRAWLR_PROXY_URL` when the task has a proxy (its own proxy URL, the
+  worker's `KRAWLR_PROXY`, Tor or home egress). `NO_PROXY` is always removed
+- `KRAWLR_HOME_EGRESS=1` on home-egress tasks
 
 Exit code `0` means success, `75` means rate limited (treated as a 429), and anything else is a
 failure. Return `http_status: 429` with `retry_after_seconds` to trigger a domain cooldown.

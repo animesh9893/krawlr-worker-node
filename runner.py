@@ -14,7 +14,8 @@ Task contract (Python payloads):
       KRAWLR_OUTPUT    path to write results JSON
       KRAWLR_BLOB_DIR  directory; every file written here is uploaded to the app's blob store
       KRAWLR_JOB_ID, KRAWLR_APP_ID, KRAWLR_ATTEMPT
-      HTTP_PROXY/HTTPS_PROXY when the worker has KRAWLR_PROXY configured
+      HTTP_PROXY/HTTPS_PROXY/ALL_PROXY and KRAWLR_PROXY_URL when the task has a proxy (the task's proxy URL, the
+        worker's KRAWLR_PROXY, Tor, or the home egress bridge); KRAWLR_HOME_EGRESS=1 on home-egress tasks
   * KRAWLR_OUTPUT may contain either a JSON list of records, or an object:
       {"records": [...], "http_status": 200, "retry_after_seconds": null,
        "status": "success" | "failure", "error": "..."}
@@ -48,7 +49,8 @@ from urllib.parse import unquote, urlsplit
 
 import requests
 
-VERSION = "1.3.0"          # 1.1.0: job params (feeder), Tor; 1.2.0: browser tasks, per-task proxy; 1.3.0: home egress
+VERSION = "1.3.1"          # 1.1.0: job params (feeder), Tor; 1.2.0: browser tasks, per-task proxy; 1.3.0: home egress;
+                           # 1.3.1: browser proxy forced for egress/Tor tasks, WebRTC leak guard, KRAWLR_PROXY_URL
 OUTPUT_LIMIT = 64 * 1024
 INLINE_BODY_LIMIT = 256 * 1024
 EX_TEMPFAIL = 75
@@ -280,9 +282,14 @@ def task_env(cfg: Config, job: dict[str, Any], workdir: Path) -> dict[str, str]:
         if not cfg.tor_proxy:
             raise RuntimeError("task needs Tor but this worker has no KRAWLR_TOR_PROXY")
         proxy = tor_proxy_for(cfg.tor_proxy, job.get("job_id", "local"), int(job.get("attempt", 1)))
+    for k in ("NO_PROXY", "no_proxy"):        # nothing may skip the proxy (task env_vars included)
+        env.pop(k, None)
     if proxy:
         for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY"):
             env[k] = proxy
+        env["KRAWLR_PROXY_URL"] = proxy        # for libraries that ignore the standard variables (aiohttp, raw sockets)
+    if job["task"].get("use_home_egress"):
+        env["KRAWLR_HOME_EGRESS"] = "1"
     return env
 
 
@@ -296,6 +303,9 @@ engine = os.environ["KRAWLR_BROWSER_ENGINE"]
 channel = "chrome" if os.environ["KRAWLR_BROWSER"] == "chrome" else None
 headless = os.environ["KRAWLR_HEADLESS"] == "1"
 proxy = json.loads(os.environ.get("KRAWLR_BROWSER_PROXY") or "null")
+# Home egress / Tor: the task's traffic MUST use this proxy, so the script cannot pick another one or go direct
+force = os.environ.get("KRAWLR_BROWSER_PROXY_FORCE") == "1"
+PROXY_FLAGS = ("--proxy-server", "--no-proxy-server", "--proxy-bypass-list", "--proxy-pac-url", "--proxy-auto-detect")
 
 
 def patch(cls, name):
@@ -303,22 +313,57 @@ def patch(cls, name):
 
     @functools.wraps(original)
     def launch(self, *args, **kwargs):      # the async API's coroutine is returned as it is, for the caller to await
-        if proxy and not kwargs.get("proxy"):
+        if proxy and (force or not kwargs.get("proxy")):
             kwargs["proxy"] = proxy
         if kwargs.get("headless") is None:
             kwargs["headless"] = headless
         if channel and self.name == "chromium" and not kwargs.get("channel"):
             kwargs["channel"] = channel
+        if proxy and self.name == "chromium":
+            flags = [a for a in (kwargs.get("args") or []) if not (force and str(a).startswith(PROXY_FLAGS))]
+            if not any(str(a).startswith("--force-webrtc-ip-handling-policy") for a in flags):
+                # WebRTC would otherwise send UDP straight out and show sites the worker's own IP
+                flags.append("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
+            kwargs["args"] = flags
+        if proxy and self.name == "firefox":
+            prefs = dict(kwargs.get("firefox_user_prefs") or {})
+            prefs["media.peerconnection.ice.proxy_only"] = True
+            if force:
+                prefs = {k: v for k, v in prefs.items() if not k.startswith("network.proxy.")}
+            kwargs["firefox_user_prefs"] = prefs
         return original(self, *args, **kwargs)
 
     setattr(cls, name, launch)
 
 
+def no_context_proxy(cls, name):
+    original = getattr(cls, name)
+
+    @functools.wraps(original)
+    def call(self, *args, **kwargs):        # a per-context proxy would replace the forced one
+        kwargs.pop("proxy", None)
+        return original(self, *args, **kwargs)
+
+    setattr(cls, name, call)
+
+
+def refuse(cls, name):
+    def call(self, *args, **kwargs):        # a remote browser would not use this machine's proxy at all
+        raise RuntimeError(f"{name}() is not allowed in a home egress / Tor task")
+
+    setattr(cls, name, call)
+
+
 # the public classes: their location is part of the API, unlike the private modules, which moved between releases
 for api in ("sync_api", "async_api"):
-    BrowserType = importlib.import_module(f"{engine}.{api}").BrowserType
-    patch(BrowserType, "launch")
-    patch(BrowserType, "launch_persistent_context")
+    mod = importlib.import_module(f"{engine}.{api}")
+    patch(mod.BrowserType, "launch")
+    patch(mod.BrowserType, "launch_persistent_context")
+    if force:
+        no_context_proxy(mod.Browser, "new_context")
+        no_context_proxy(mod.Browser, "new_page")
+        refuse(mod.BrowserType, "connect")
+        refuse(mod.BrowserType, "connect_over_cdp")
 sys.argv = ["task.py"]
 runpy.run_path("task.py", run_name="__main__")
 '''
@@ -374,6 +419,8 @@ def prepare_browser(cfg: Config, task: dict[str, Any], env: dict[str, str], work
                KRAWLR_HEADLESS="1" if headless else "0")
     if env.get("HTTPS_PROXY"):
         env["KRAWLR_BROWSER_PROXY"] = json.dumps(browser_proxy(env["HTTPS_PROXY"], bool(task.get("use_tor"))))
+        if task.get("use_home_egress") or task.get("use_tor"):
+            env["KRAWLR_BROWSER_PROXY_FORCE"] = "1"
     (workdir / "task.py").write_text(task["code"])
     (workdir / "krawlr_browser.py").write_text(BROWSER_BOOTSTRAP)
     cmd = [str(python), str(workdir / "krawlr_browser.py")]

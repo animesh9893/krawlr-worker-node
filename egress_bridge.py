@@ -32,6 +32,7 @@ SIG_VERSION = "krawlr-egress-v1"
 MAX_HEAD = 32 * 1024
 CHUNK = 64 * 1024
 TARGET_RE = re.compile(r"^(\[[0-9a-fA-F:.]+\]|[A-Za-z0-9.-]{1,253}):\d{1,5}$")
+GATEWAY_CONNECT_TIMEOUT = 4      # per gateway address; a dead edge address must not stall the stream
 HOP_HEADERS = {b"proxy-authorization", b"proxy-connection", b"connection", b"keep-alive", b"te", b"trailer",
                b"upgrade", b"proxy-authenticate"}
 
@@ -47,6 +48,8 @@ class EgressError(Exception):
 
 class EgressBridge:
     def __init__(self, url: str, session_id: str, token: str, log: Callable[[str], None] | None = None) -> None:
+        if url.startswith(("https://", "http://")):          # same endpoint, written as a web URL
+            url = "ws" + url[len("http"):]
         u = urlsplit(url)
         if u.scheme != "wss" and not (u.scheme == "ws" and u.hostname in ("127.0.0.1", "localhost")):
             raise EgressError("egress gateway URL must be wss:// (plain ws only for local tests)")
@@ -66,6 +69,9 @@ class EgressBridge:
         self._open: set[object] = set()
         self.refusals = 0
         self.last_refusal: str | None = None
+        self._gw_host = u.hostname or ""
+        self._gw_port = u.port or (443 if u.scheme == "wss" else 80)
+        self._good_addr: str | None = None      # the gateway address that answered last
         self.streams = 0
 
     @property
@@ -166,6 +172,29 @@ class EgressBridge:
                 self._untrack(ws)
             self._untrack(conn)
 
+    def _gateway_socket(self) -> socket.socket:
+        """TCP connection to the gateway. The gateway's name has several edge addresses and one of them can be
+        unreachable from a given network; trying each with a short timeout (the last good one first) keeps a dead
+        address from stalling every other stream until the WebSocket open timeout."""
+        infos = socket.getaddrinfo(self._gw_host, self._gw_port, type=socket.SOCK_STREAM)
+        addrs = list(dict.fromkeys(i[4][0] for i in sorted(infos, key=lambda i: i[0] != socket.AF_INET)))
+        if self._good_addr in addrs:
+            addrs.remove(self._good_addr)
+            addrs.insert(0, self._good_addr)
+        last: OSError | None = None
+        for a in addrs[:6]:
+            try:
+                sock = socket.create_connection((a, self._gw_port), timeout=GATEWAY_CONNECT_TIMEOUT)
+            except OSError as exc:
+                last = exc
+                if a == self._good_addr:
+                    self._good_addr = None
+                continue
+            sock.settimeout(None)
+            self._good_addr = a
+            return sock
+        raise last or OSError("gateway has no address")
+
     def _dial(self, dest: str) -> ClientConnection | None:
         if self._closed.is_set() or not self._token:
             return None
@@ -178,7 +207,8 @@ class EgressBridge:
             "X-Egress-Signature": sign(self._token, self.session_id, ts, nonce, dest),
         }
         try:
-            ws = connect(self.url, additional_headers=headers, open_timeout=20, close_timeout=3, max_size=2**20,
+            sock = self._gateway_socket()
+            ws = connect(self.url, sock=sock, additional_headers=headers, open_timeout=20, close_timeout=3, max_size=2**20,
                          compression=None, user_agent_header="krawlr-egress-bridge", ping_interval=20, ping_timeout=30)
         except InvalidStatus as exc:
             reason = _refusal_reason(exc)
@@ -189,7 +219,10 @@ class EgressBridge:
             return None
         except (OSError, WebSocketException, TimeoutError) as exc:
             self.refusals += 1
-            self.last_refusal = f"gateway_unreachable ({exc.__class__.__name__})"
+            reason = f"gateway_unreachable ({exc.__class__.__name__}: {str(exc)[:120]})"
+            if reason != self.last_refusal:
+                self._log(f"home egress could not reach the gateway: {reason}")
+            self.last_refusal = reason
             return None
         self._track(ws)
         self.streams += 1
