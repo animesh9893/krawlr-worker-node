@@ -288,27 +288,29 @@ engine = os.environ["KRAWLR_BROWSER_ENGINE"]
 channel = "chrome" if os.environ["KRAWLR_BROWSER"] == "chrome" else None
 headless = os.environ["KRAWLR_HEADLESS"] == "1"
 proxy = json.loads(os.environ.get("KRAWLR_BROWSER_PROXY") or "null")
-BrowserType = importlib.import_module(engine + "._impl._browser_type").BrowserType
 
 
-def patch(name):
-    original = getattr(BrowserType, name)
+def patch(cls, name):
+    original = getattr(cls, name)
 
     @functools.wraps(original)
-    async def launch(self, *args, **kwargs):
+    def launch(self, *args, **kwargs):      # the async API's coroutine is returned as it is, for the caller to await
         if proxy and not kwargs.get("proxy"):
             kwargs["proxy"] = proxy
         if kwargs.get("headless") is None:
             kwargs["headless"] = headless
         if channel and self.name == "chromium" and not kwargs.get("channel"):
             kwargs["channel"] = channel
-        return await original(self, *args, **kwargs)
+        return original(self, *args, **kwargs)
 
-    setattr(BrowserType, name, launch)
+    setattr(cls, name, launch)
 
 
-patch("launch")
-patch("launch_persistent_context")
+# the public classes: their location is part of the API, unlike the private modules, which moved between releases
+for api in ("sync_api", "async_api"):
+    BrowserType = importlib.import_module(f"{engine}.{api}").BrowserType
+    patch(BrowserType, "launch")
+    patch(BrowserType, "launch_persistent_context")
 sys.argv = ["task.py"]
 runpy.run_path("task.py", run_name="__main__")
 '''
