@@ -25,12 +25,15 @@ home machine (`docker-compose.yml`, with Tor) and on GitHub Actions (`.github/wo
 `VERSION` in `runner.py` is sent on every lease and the control plane filters jobs by it:
 1.1.0 job params / Tor, 1.2.0 browser tasks and per-task proxy, 1.3.0 home egress (needs a per-worker key and
 `KRAWLR_HOME_EGRESS=1`), 1.3.1 forced browser proxy for egress/Tor tasks, WebRTC leak guard, `KRAWLR_PROXY_URL`,
-multi-address gateway dialing. Bump it with any behaviour change and add a matching floor on the control plane if
+multi-address gateway dialing, 1.3.2 WebRTC guard as a page init script (Chrome stable and WebKit ignored the
+launch flags). Bump it with any behaviour change and add a matching floor on the control plane if
 old workers must not get the job.
 
 ## Rules that matter
 
 - Fail closed: a `use_home_egress` or `use_tor` task must never run without its tunnel.
+- Test what a website sees, not what `page.evaluate` sees: Patchright evaluates in an isolated world, so a probe
+  there misses main-world patches. Serve a probe page with `page.route` and read its result from the DOM.
 - Logs of the GitHub repo are public: no task names, destinations, output or secrets unless `--verbose`.
 - The control-plane HTTP session has `trust_env=False`, so task proxies never carry control-plane calls.
 - `websockets` is pinned to 15.0.1 (sync client API).

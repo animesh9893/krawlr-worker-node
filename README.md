@@ -195,9 +195,11 @@ workflow sets it; the control plane decides whether any are handed out, and it i
   tries each with a 4 s timeout and keeps using the one that answered.
 - Needs `websockets` (in `requirements.txt`). See the control plane README for the security model.
 
-**What works in the task, unchanged.** Verified live on 1.3.1 with `requests` (https and plain http) and Patchright +
-Chrome (exit IP and WebRTC candidates = the home IP, even when the script passes `--no-proxy-server`). The other
-browsers use the same launch hook but have not been run through home egress yet.
+**What works in the task, unchanged.** Verified on GitHub Actions (2026-12-10): `requests` (https and plain http),
+Playwright Chromium / Firefox / WebKit, Patchright Chromium and Patchright + Chrome all left through the home IP, also
+when the script passed `--no-proxy-server`. WebRTC exposure is checked the way a website sees it (the page's own
+script, not `page.evaluate`, which Patchright runs in an isolated world): 1.3.1 still leaked it in Chrome stable and
+WebKit, 1.3.2 closes that.
 
 | In the task | Through home egress? |
 |---|---|
@@ -205,7 +207,7 @@ browsers use the same launch hook but have not been run through home egress yet.
 | `aiohttp` | only with `ClientSession(trust_env=True)` or `proxy=os.environ["KRAWLR_PROXY_URL"]` |
 | Playwright / Patchright `launch()` and `launch_persistent_context()` (sync and async, Chromium, Chrome, Firefox, WebKit) | yes, forced: a `proxy=` argument, `--proxy-server` / `--no-proxy-server` flags and Firefox `network.proxy.*` prefs from the script are replaced |
 | `browser.new_context(proxy=...)` / `new_page(proxy=...)` | the `proxy` argument is dropped, so the forced proxy stays |
-| WebRTC in the browser | restricted to the proxy (Chromium `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`, Firefox `media.peerconnection.ice.proxy_only`), so the runner's IP does not leak |
+| WebRTC in the browser | cannot reveal the runner's IP: every page gets a script that gives `RTCPeerConnection` no STUN/TURN servers and relay-only mode (1.3.2; needed for Chrome stable and WebKit), plus Chromium `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` and Firefox `media.peerconnection.ice.proxy_only`. Applies to every task with a proxy |
 | `connect()` / `connect_over_cdp()` to a remote browser | refused: a remote browser would not use this proxy |
 | Raw sockets, UDP, DNS lookups made by the script itself | not proxied. Use HTTP(S) clients |
 

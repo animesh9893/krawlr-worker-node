@@ -49,8 +49,9 @@ from urllib.parse import unquote, urlsplit
 
 import requests
 
-VERSION = "1.3.1"          # 1.1.0: job params (feeder), Tor; 1.2.0: browser tasks, per-task proxy; 1.3.0: home egress;
-                           # 1.3.1: browser proxy forced for egress/Tor tasks, WebRTC leak guard, KRAWLR_PROXY_URL
+VERSION = "1.3.2"          # 1.1.0: job params (feeder), Tor; 1.2.0: browser tasks, per-task proxy; 1.3.0: home egress;
+                           # 1.3.1: browser proxy forced for egress/Tor tasks, WebRTC leak guard, KRAWLR_PROXY_URL;
+                           # 1.3.2: WebRTC guard as a page script too (Chrome stable and WebKit ignored the flags)
 OUTPUT_LIMIT = 64 * 1024
 INLINE_BODY_LIMIT = 256 * 1024
 EX_TEMPFAIL = 75
@@ -297,7 +298,7 @@ def task_env(cfg: Config, job: dict[str, Any], workdir: Path) -> dict[str, str]:
 # Runs in front of a browser task's script. It patches the one place every launch goes through (sync and async), so a
 # plain `chromium.launch()` still gets the task's proxy and cannot leave through the worker's own IP by accident.
 BROWSER_BOOTSTRAP = '''
-import functools, importlib, json, os, runpy, sys
+import functools, importlib, inspect, json, os, runpy, sys
 
 engine = os.environ["KRAWLR_BROWSER_ENGINE"]
 channel = "chrome" if os.environ["KRAWLR_BROWSER"] == "chrome" else None
@@ -306,6 +307,36 @@ proxy = json.loads(os.environ.get("KRAWLR_BROWSER_PROXY") or "null")
 # Home egress / Tor: the task's traffic MUST use this proxy, so the script cannot pick another one or go direct
 force = os.environ.get("KRAWLR_BROWSER_PROXY_FORCE") == "1"
 PROXY_FLAGS = ("--proxy-server", "--no-proxy-server", "--proxy-bypass-list", "--proxy-pac-url", "--proxy-auto-detect")
+# WebRTC talks to STUN/TURN servers over UDP, around any HTTP proxy, and shows them the worker's own IP. Launch flags do
+# not cover every browser (Chrome stable, WebKit), so each page also gets this: no ICE servers and relay-only, which
+# leaves WebRTC nothing to contact. The API itself stays in place.
+WEBRTC_GUARD = """(() => {
+  const strip = c => Object.assign({}, c || {}, {iceServers: [], iceTransportPolicy: "relay"});
+  for (const name of ["RTCPeerConnection", "webkitRTCPeerConnection", "mozRTCPeerConnection"]) {
+    const O = window[name];
+    if (typeof O !== "function" || O.__krawlr) continue;
+    const W = function RTCPeerConnection(c, ...rest) { return new O(strip(c), ...rest); };
+    W.prototype = O.prototype;
+    Object.setPrototypeOf(W, O);
+    Object.defineProperty(W, "__krawlr", {value: true});
+    try { Object.defineProperty(O.prototype, "constructor", {value: W, configurable: true, writable: true}); } catch (e) {}
+    const sc = O.prototype.setConfiguration;
+    if (sc) O.prototype.setConfiguration = function (c) { return sc.call(this, strip(c)); };
+    window[name] = W;
+  }
+})();"""
+
+
+def guarded(result, context_of):
+    """Add the WebRTC guard to the context that a launch / new_context / new_page call returns (sync or async)."""
+    if inspect.isawaitable(result):
+        async def run():
+            obj = await result
+            await context_of(obj).add_init_script(script=WEBRTC_GUARD)
+            return obj
+        return run()
+    context_of(result).add_init_script(script=WEBRTC_GUARD)
+    return result
 
 
 def patch(cls, name):
@@ -331,18 +362,22 @@ def patch(cls, name):
             if force:
                 prefs = {k: v for k, v in prefs.items() if not k.startswith("network.proxy.")}
             kwargs["firefox_user_prefs"] = prefs
-        return original(self, *args, **kwargs)
+        result = original(self, *args, **kwargs)
+        if proxy and name == "launch_persistent_context":
+            return guarded(result, lambda ctx: ctx)
+        return result
 
     setattr(cls, name, launch)
 
 
-def no_context_proxy(cls, name):
+def new_context(cls, name, context_of):
     original = getattr(cls, name)
 
     @functools.wraps(original)
-    def call(self, *args, **kwargs):        # a per-context proxy would replace the forced one
-        kwargs.pop("proxy", None)
-        return original(self, *args, **kwargs)
+    def call(self, *args, **kwargs):
+        if force:
+            kwargs.pop("proxy", None)       # a per-context proxy would replace the forced one
+        return guarded(original(self, *args, **kwargs), context_of)
 
     setattr(cls, name, call)
 
@@ -359,9 +394,10 @@ for api in ("sync_api", "async_api"):
     mod = importlib.import_module(f"{engine}.{api}")
     patch(mod.BrowserType, "launch")
     patch(mod.BrowserType, "launch_persistent_context")
+    if proxy:
+        new_context(mod.Browser, "new_context", lambda ctx: ctx)
+        new_context(mod.Browser, "new_page", lambda page: page.context)
     if force:
-        no_context_proxy(mod.Browser, "new_context")
-        no_context_proxy(mod.Browser, "new_page")
         refuse(mod.BrowserType, "connect")
         refuse(mod.BrowserType, "connect_over_cdp")
 sys.argv = ["task.py"]
