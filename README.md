@@ -153,6 +153,23 @@ Notes:
   covered before running it at volume. For continuous scraping, the VPS option is cheaper and
   more reliable.
 
+## Browser tasks (Playwright / Patchright)
+
+In the portal pick the task type **Browser**, then the engine, browser and headless/headed. The code is an ordinary
+Python Playwright script; it reports results the same way as a Python task. The engine package is installed by the
+worker, so requirements only need your other libraries (add `patchright==X.Y.Z` there to pin a version).
+
+- **Who runs them:** only workers with `browser` in `KRAWLR_SUPPORTS`. The GitHub Actions workflow has it; the Docker
+  worker does not, so browser jobs go out through GitHub's IPs.
+- **Network:** leave **Proxy URL** empty to use the worker's own IP (or its `KRAWLR_PROXY`), or enter
+  `http://user:password@host:port`. The task's proxy wins. It is applied to every `launch()` and
+  `launch_persistent_context()` that does not pass its own `proxy`, and set as `HTTP_PROXY`/`HTTPS_PROXY` for other
+  libraries. It does **not** cover `connect_over_cdp` or `playwright.request` contexts.
+- **SOCKS:** browsers cannot send a SOCKS password; use an HTTP proxy when the proxy needs a login.
+- **Time:** the first job on a fresh runner also installs the browser, so keep the task timeout at a few minutes or more.
+- **Upgrade order:** update the control plane before the workers. An older control plane rejects a worker that
+  announces `browser`.
+
 ## Local development
 
 ```bash

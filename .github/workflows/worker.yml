@@ -16,7 +16,7 @@
 #
 # Setup (repo Settings -> Secrets and variables -> Actions):
 #   secret   KRAWLR_WORKER_KEY     per-worker key from the admin portal
-#   secret   KRAWLR_PROXY          (optional) egress proxy for task traffic
+#   secret   KRAWLR_PROXY          (optional) default egress proxy for task traffic; a task's own proxy URL wins
 #   variable KRAWLR_API_URL        e.g. https://api.krawlr.xyz
 #   variable KRAWLR_CRON_ENABLED   "true" to enable the schedule below as bounded runs (manual runs always work)
 #   variable KRAWLR_LOOP_ENABLED   "true" for loop mode (also enables the schedule, as a watchdog)
@@ -71,12 +71,18 @@ jobs:
       - name: Restore task virtualenv cache
         uses: actions/cache@v4
         with:
-          path: ~/.cache/krawlr/venvs
+          path: |
+            ~/.cache/krawlr/venvs
+            ~/.cache/krawlr/browsers
           key: krawlr-venvs-${{ runner.os }}-${{ github.run_id }}
           restore-keys: krawlr-venvs-${{ runner.os }}-
 
       - name: Install runner
         run: pip install -r requirements.txt
+
+      # headed browser tasks run on a virtual display
+      - name: Ensure a virtual display
+        run: (command -v xvfb-run && command -v xauth) || (sudo apt-get update && sudo apt-get install -y xvfb xauth)
 
       - name: Decide mode
         id: mode
@@ -98,6 +104,8 @@ jobs:
           KRAWLR_WORKER_KEY: ${{ secrets.KRAWLR_WORKER_KEY }}
           KRAWLR_PROXY: ${{ secrets.KRAWLR_PROXY }}
           KRAWLR_WORKER_TYPE: github-actions
+          KRAWLR_SUPPORTS: python,curl,browser   # browser = Playwright/Patchright tasks
+          KRAWLR_BROWSER_DEPS: "1"               # let the browser install add system libraries (passwordless sudo here)
           KRAWLR_WORKER_ID: gha-${{ github.repository_owner }}-${{ github.run_id }}
           KRAWLR_VERBOSE: "0"   # task output goes to the control plane, never to public logs
           MAX_MINUTES: ${{ steps.mode.outputs.minutes }}

@@ -3,7 +3,8 @@
 
 A generic, stateless runner: it contains no target URLs, no scraping logic and no database
 credentials. It leases jobs from the Krawlr control plane, runs the Python/cURL payload in an
-isolated temp directory (with a cached virtualenv per requirements set), uploads blobs, submits
+isolated temp directory (with a cached virtualenv per requirements set; `browser` tasks are Python
+Playwright/Patchright scripts, enabled with KRAWLR_SUPPORTS=python,curl,browser), uploads blobs, submits
 results with an idempotent retry, and cleans up.
 
 Configuration comes from environment variables (see .env.example) or CLI flags.
@@ -43,10 +44,11 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 import requests
 
-VERSION = "1.1.0"          # 1.1.0: job params (feeder), Tor
+VERSION = "1.2.0"          # 1.1.0: job params (feeder), Tor; 1.2.0: browser tasks, per-task proxy
 OUTPUT_LIMIT = 64 * 1024
 INLINE_BODY_LIMIT = 256 * 1024
 EX_TEMPFAIL = 75
@@ -265,7 +267,7 @@ def task_env(cfg: Config, job: dict[str, Any], workdir: Path) -> dict[str, str]:
         "TMPDIR": str(workdir / "tmp"),
         "PYTHONUNBUFFERED": "1",
     })
-    proxy = cfg.proxy
+    proxy = job["task"].get("proxy_url") or cfg.proxy     # the task's own proxy wins over the worker's
     if job["task"].get("use_tor"):
         if not cfg.tor_proxy:
             raise RuntimeError("task needs Tor but this worker has no KRAWLR_TOR_PROXY")
@@ -274,6 +276,105 @@ def task_env(cfg: Config, job: dict[str, Any], workdir: Path) -> dict[str, str]:
         for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY"):
             env[k] = proxy
     return env
+
+
+# ---------------------------------------------------------------------------- browser tasks
+# Runs in front of a browser task's script. It patches the one place every launch goes through (sync and async), so a
+# plain `chromium.launch()` still gets the task's proxy and cannot leave through the worker's own IP by accident.
+BROWSER_BOOTSTRAP = '''
+import functools, importlib, json, os, runpy, sys
+
+engine = os.environ["KRAWLR_BROWSER_ENGINE"]
+channel = "chrome" if os.environ["KRAWLR_BROWSER"] == "chrome" else None
+headless = os.environ["KRAWLR_HEADLESS"] == "1"
+proxy = json.loads(os.environ.get("KRAWLR_BROWSER_PROXY") or "null")
+BrowserType = importlib.import_module(engine + "._impl._browser_type").BrowserType
+
+
+def patch(name):
+    original = getattr(BrowserType, name)
+
+    @functools.wraps(original)
+    async def launch(self, *args, **kwargs):
+        if proxy and not kwargs.get("proxy"):
+            kwargs["proxy"] = proxy
+        if kwargs.get("headless") is None:
+            kwargs["headless"] = headless
+        if channel and self.name == "chromium" and not kwargs.get("channel"):
+            kwargs["channel"] = channel
+        return await original(self, *args, **kwargs)
+
+    setattr(BrowserType, name, launch)
+
+
+patch("launch")
+patch("launch_persistent_context")
+sys.argv = ["task.py"]
+runpy.run_path("task.py", run_name="__main__")
+'''
+_installed_browsers: set[tuple[str, str]] = set()
+
+
+def browser_proxy(proxy: str, from_tor: bool) -> dict[str, str]:
+    """Turn a proxy URL into Playwright's launch(proxy=...) form."""
+    u = urlsplit(proxy)
+    scheme = "socks5" if u.scheme == "socks5h" else u.scheme
+    out = {"server": f"{scheme}://{u.netloc.rsplit('@', 1)[-1]}"}
+    if u.username:
+        if scheme.startswith("socks"):
+            if not from_tor:      # for Tor the name only picks a circuit, so it can be dropped
+                raise RuntimeError("browsers cannot log in to a SOCKS proxy; use an http proxy")
+        else:
+            out.update(username=unquote(u.username), password=unquote(u.password or ""))
+    return out
+
+
+def install_browser(python: Path, engine: str, browser: str, browsers_dir: str, timeout: int) -> None:
+    if (str(python), browser) in _installed_browsers:
+        return
+    if not (browser == "chrome" and shutil.which("google-chrome")):   # already there on GitHub runners
+        env = {k: os.environ[k] for k in SAFE_PARENT_ENV if k in os.environ}
+        env["PLAYWRIGHT_BROWSERS_PATH"] = browsers_dir
+        deps = ["--with-deps"] if os.environ.get("KRAWLR_BROWSER_DEPS") == "1" else []   # system libs, needs sudo
+        subprocess.run([str(python), "-m", engine, "install", *deps, browser], env=env, check=True,
+                       capture_output=True, text=True, timeout=timeout)
+    _installed_browsers.add((str(python), browser))
+
+
+def prepare_browser(cfg: Config, task: dict[str, Any], env: dict[str, str], workdir: Path, timeout: int) -> list[str]:
+    """Install what the browser task needs and return the command that runs it."""
+    opts = task.get("browser") or {}
+    engine = opts.get("engine") or "patchright"
+    browser = opts.get("browser") or "chromium"
+    headless = opts.get("headless", True)
+    if engine not in ("playwright", "patchright") or browser not in ("chromium", "chrome", "firefox", "webkit"):
+        raise RuntimeError(f"unsupported browser setup {engine}/{browser}")
+
+    reqs = list(task.get("requirements") or [])
+    if not any(re.split(r"[\s\[<>=!~;@]", r.strip(), maxsplit=1)[0].lower() == engine for r in reqs):
+        reqs.append(engine)
+    if task.get("use_tor"):
+        reqs.append("PySocks")
+    python = ensure_venv(cfg, reqs)
+
+    browsers_dir = os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or str(cfg.cache_dir.resolve() / "browsers")
+    install_browser(python, engine, browser, browsers_dir, timeout)
+
+    env.update(PLAYWRIGHT_BROWSERS_PATH=browsers_dir, KRAWLR_BROWSER_ENGINE=engine, KRAWLR_BROWSER=browser,
+               KRAWLR_HEADLESS="1" if headless else "0")
+    if env.get("HTTPS_PROXY"):
+        env["KRAWLR_BROWSER_PROXY"] = json.dumps(browser_proxy(env["HTTPS_PROXY"], bool(task.get("use_tor"))))
+    (workdir / "task.py").write_text(task["code"])
+    (workdir / "krawlr_browser.py").write_text(BROWSER_BOOTSTRAP)
+    cmd = [str(python), str(workdir / "krawlr_browser.py")]
+    if not headless:
+        if os.environ.get("DISPLAY"):      # a real or already running virtual display
+            env.update({k: os.environ[k] for k in ("DISPLAY", "XAUTHORITY") if k in os.environ})
+        elif shutil.which("xvfb-run"):
+            cmd = ["xvfb-run", "-a", *cmd]
+        else:
+            raise RuntimeError("headed browser tasks need a display: install xvfb on this worker")
+    return cmd
 
 
 def run_process(cmd: list[str], env: dict[str, str], cwd: Path, timeout: int) -> tuple[int | None, str, str, bool]:
@@ -368,6 +469,10 @@ def execute(cfg: Config, job: dict[str, Any]) -> dict[str, Any]:
             script.write_text(task["code"])
             remaining = max(5, timeout - int(time.monotonic() - started))
             code, out, err, timed_out = run_process([str(python), str(script)], env, workdir, remaining)
+        elif task["task_type"] == "browser":
+            cmd = prepare_browser(cfg, task, env, workdir, timeout)
+            remaining = max(5, timeout - int(time.monotonic() - started))
+            code, out, err, timed_out = run_process(cmd, env, workdir, remaining)
         elif task["task_type"] == "curl":
             if not shutil.which("curl"):
                 raise RuntimeError("curl is not installed on this worker")
