@@ -10,7 +10,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certifi
 WORKDIR /worker
 COPY requirements.txt .
 RUN pip install -r requirements.txt
-COPY runner.py .
+COPY runner.py egress_bridge.py ./
 
 USER krawlr
 VOLUME ["/cache"]

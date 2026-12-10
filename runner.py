@@ -48,7 +48,7 @@ from urllib.parse import unquote, urlsplit
 
 import requests
 
-VERSION = "1.2.0"          # 1.1.0: job params (feeder), Tor; 1.2.0: browser tasks, per-task proxy
+VERSION = "1.3.0"          # 1.1.0: job params (feeder), Tor; 1.2.0: browser tasks, per-task proxy; 1.3.0: home egress
 OUTPUT_LIMIT = 64 * 1024
 INLINE_BODY_LIMIT = 256 * 1024
 EX_TEMPFAIL = 75
@@ -87,6 +87,9 @@ class Config:
         # Tor SOCKS proxy (e.g. socks5h://tor:9050). Setting it makes this worker advertise Tor to the control
         # plane, which then hands it tasks that have "Use Tor" on (and only workers with Tor get those).
         self.tor_proxy = os.environ.get("KRAWLR_TOR_PROXY") or None
+        # Home egress: this worker may take tasks that must leave through the control plane's own connection.
+        # Needs a per-worker key (the control plane never hands egress sessions to dev tokens) and `websockets`.
+        self.home_egress = os.environ.get("KRAWLR_HOME_EGRESS", "") in ("1", "true", "yes") and bool(self.worker_key)
         self.poll_interval = args.poll_interval if args.poll_interval is not None else env_int("KRAWLR_POLL_INTERVAL", 10)
         # While the queue stays empty the wait between polls grows up to this many seconds (resets on a job).
         self.poll_max_interval = max(self.poll_interval, env_int("KRAWLR_POLL_MAX_INTERVAL", 30))
@@ -123,7 +126,7 @@ class Api:
     def lease(self, max_timeout: int | None) -> dict[str, Any] | None:
         body: dict[str, Any] = {"worker_id": self.cfg.worker_id, "worker_type": self.cfg.worker_type,
                                 "hostname": socket.gethostname(), "version": VERSION, "supports": self.cfg.supports,
-                "tor": bool(self.cfg.tor_proxy)}
+                "tor": bool(self.cfg.tor_proxy), "home_egress": self.cfg.home_egress}
         if max_timeout:
             body["max_timeout_seconds"] = max(10, max_timeout)
         r = self.s.post(self._url("/api/v1/workers/lease"), json=body, timeout=30)
@@ -268,6 +271,11 @@ def task_env(cfg: Config, job: dict[str, Any], workdir: Path) -> dict[str, str]:
         "PYTHONUNBUFFERED": "1",
     })
     proxy = job["task"].get("proxy_url") or cfg.proxy     # the task's own proxy wins over the worker's
+    if job["task"].get("use_home_egress"):
+        # fail closed: a home-egress task never falls back to this worker's own IP or its default proxy
+        if not job.get("_egress_proxy"):
+            raise RuntimeError("task needs home egress but no egress session is open")
+        proxy = job["_egress_proxy"]
     if job["task"].get("use_tor"):
         if not cfg.tor_proxy:
             raise RuntimeError("task needs Tor but this worker has no KRAWLR_TOR_PROXY")
@@ -518,6 +526,12 @@ def execute(cfg: Config, job: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+# ---------------------------------------------------------------------------- home egress
+def open_egress(info: dict[str, Any]) -> Any:
+    from egress_bridge import EgressBridge     # imported lazily: only home-egress workers need `websockets`
+    return EgressBridge(info["url"], info["session_id"], info["token"], log=log).start()
+
+
 # ---------------------------------------------------------------------------- main loop
 class Runner:
     def __init__(self, cfg: Config) -> None:
@@ -545,10 +559,22 @@ class Runner:
         log(f"job {jid} attempt={job['attempt']} type={job['task']['task_type']}{name}")
         hb = Heartbeat(self.api, job["job_token"], job.get("heartbeat_interval_seconds", 30))
         hb.start()
+        bridge = None
         try:
+            if job.get("egress"):
+                try:
+                    bridge = open_egress(job["egress"])
+                    job["_egress_proxy"] = bridge.proxy_url
+                except Exception as exc:  # noqa: BLE001 - the task then fails closed in task_env
+                    log(f"job {jid}: could not open home egress ({exc.__class__.__name__}: {exc})")
             res = execute(self.cfg, job)
         finally:
             hb.stop.set()
+            if bridge:
+                bridge.stop()        # close the tunnel before reporting; the gateway also ends it on submit
+                job.pop("_egress_proxy", None)
+                log(f"job {jid}: home egress closed ({bridge.streams} streams, {bridge.refusals} refused)")
+            job.pop("egress", None)
         workdir = Path(res.pop("_workdir"))
         try:
             if hb.lost:
@@ -584,7 +610,8 @@ class Runner:
 
     def loop(self) -> int:
         log(f"worker {self.cfg.worker_id} ({self.cfg.worker_type}) -> {self.cfg.api_url}"
-            + (" via proxy" if self.cfg.proxy else "") + (" +tor" if self.cfg.tor_proxy else ""))
+            + (" via proxy" if self.cfg.proxy else "") + (" +tor" if self.cfg.tor_proxy else "")
+            + (" +home-egress" if self.cfg.home_egress else ""))
         done = 0
         idle_since = time.monotonic()
         backoff = self.cfg.poll_interval

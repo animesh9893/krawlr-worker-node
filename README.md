@@ -170,6 +170,20 @@ worker, so requirements only need your other libraries (add `patchright==X.Y.Z` 
 - **Upgrade order:** update the control plane before the workers. An older control plane rejects a worker that
   announces `browser`.
 
+## Home egress
+
+A task with **Use home egress** sends its traffic out through the control plane machine's own connection instead of
+the worker's IP. Only runners 1.3.0+ with a per-worker key and `KRAWLR_HOME_EGRESS=1` lease these tasks (the GitHub
+workflow sets it; the control plane decides whether any are handed out, and it is off until you turn it on in the portal).
+
+- For each such job the lease includes a short-lived session. `egress_bridge.py` starts a proxy on `127.0.0.1` with a
+  random password, and the task gets it as `HTTP(S)_PROXY` and as the browser's launch proxy. Every connection becomes a
+  signed WebSocket to the gateway (`egress.krawlr.xyz`). The session secret stays inside the runner process.
+- **Fail closed.** If the session cannot be opened the job fails. It never falls back to the worker's own IP or `KRAWLR_PROXY`.
+- The bridge is stopped as soon as the task ends, and the control plane closes the session when the result is submitted.
+- Logs show only `home egress closed (N streams, M refused)` and refusal reasons, never destinations.
+- Needs `websockets` (in `requirements.txt`). See the control plane README for the security model.
+
 ## Local development
 
 ```bash
@@ -192,6 +206,7 @@ Every setting is an environment variable (see `.env.example`). Most can also be 
 | `KRAWLR_WORKER_TYPE` | `--worker-type` | `generic` | Grouping label in analytics |
 | `KRAWLR_WORKER_ID` | `--worker-id` | `<type>-<host>-<rand>` | |
 | `KRAWLR_PROXY` | | | Egress proxy for task traffic only |
+| `KRAWLR_HOME_EGRESS` | | `0` | `1` = may lease "Use home egress" tasks (needs a per-worker key). The Actions workflow sets it |
 | `KRAWLR_TOR_PROXY` | | | Tor SOCKS proxy (`socks5h://tor:9050`). Makes this worker advertise Tor and run `use_tor` tasks through it. Set by `docker-compose.yml` |
 | `KRAWLR_POLL_INTERVAL` | `--poll-interval` | `10` | Seconds between polls when the queue is empty |
 | `KRAWLR_MAX_RUNTIME` | `--max-runtime` | `0` (∞) | Stop leasing before this budget runs out. Only jobs whose timeout fits are leased |

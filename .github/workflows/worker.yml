@@ -105,6 +105,7 @@ jobs:
           KRAWLR_PROXY: ${{ secrets.KRAWLR_PROXY }}
           KRAWLR_WORKER_TYPE: github-actions
           KRAWLR_SUPPORTS: python,curl,browser   # browser = Playwright/Patchright tasks
+          KRAWLR_HOME_EGRESS: "1"                # may take "Home egress" tasks; the control plane decides (off by default)
           KRAWLR_BROWSER_DEPS: "1"               # let the browser install add system libraries (passwordless sudo here)
           KRAWLR_WORKER_ID: gha-${{ github.repository_owner }}-${{ github.run_id }}
           KRAWLR_VERBOSE: "0"   # task output goes to the control plane, never to public logs
