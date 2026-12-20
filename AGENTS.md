@@ -26,7 +26,7 @@ home machine (`docker-compose.yml`, with Tor) and on GitHub Actions (`.github/wo
 1.1.0 job params / Tor, 1.2.0 browser tasks and per-task proxy, 1.3.0 home egress (needs a per-worker key and
 `KRAWLR_HOME_EGRESS=1`), 1.3.1 forced browser proxy for egress/Tor tasks, WebRTC leak guard, `KRAWLR_PROXY_URL`,
 multi-address gateway dialing, 1.3.2 WebRTC guard as a page init script (Chrome stable and WebKit ignored the
-launch flags). Bump it with any behaviour change and add a matching floor on the control plane if
+launch flags). 1.3.3 keeps renewing the lease until the result is uploaded. Bump it with any behaviour change and add a matching floor on the control plane if
 old workers must not get the job.
 
 ## Rules that matter

@@ -49,9 +49,10 @@ from urllib.parse import unquote, urlsplit
 
 import requests
 
-VERSION = "1.3.2"          # 1.1.0: job params (feeder), Tor; 1.2.0: browser tasks, per-task proxy; 1.3.0: home egress;
+VERSION = "1.3.3"          # 1.1.0: job params (feeder), Tor; 1.2.0: browser tasks, per-task proxy; 1.3.0: home egress;
                            # 1.3.1: browser proxy forced for egress/Tor tasks, WebRTC leak guard, KRAWLR_PROXY_URL;
-                           # 1.3.2: WebRTC guard as a page script too (Chrome stable and WebKit ignored the flags)
+                           # 1.3.2: WebRTC guard as a page script too (Chrome stable and WebKit ignored the flags);
+                           # 1.3.3: the lease is renewed until the result is uploaded
 OUTPUT_LIMIT = 64 * 1024
 INLINE_BODY_LIMIT = 256 * 1024
 EX_TEMPFAIL = 75
@@ -651,8 +652,10 @@ class Runner:
                 except Exception as exc:  # noqa: BLE001 - the task then fails closed in task_env
                     log(f"job {jid}: could not open home egress ({exc.__class__.__name__}: {exc})")
             res = execute(self.cfg, job)
-        finally:
+        except BaseException:
             hb.stop.set()
+            raise
+        finally:
             if bridge:
                 bridge.stop()        # close the tunnel before reporting; the gateway also ends it on submit
                 job.pop("_egress_proxy", None)
@@ -689,6 +692,7 @@ class Runner:
                     print(res["stderr"], file=sys.stderr)
             return outcome
         finally:
+            hb.stop.set()            # only now: uploading a large result can outlast the lease
             shutil.rmtree(workdir, ignore_errors=True)
 
     def loop(self) -> int:
