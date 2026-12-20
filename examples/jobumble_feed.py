@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import unquote
 
 import requests
 
@@ -137,7 +138,7 @@ def capture(item: str) -> dict:
         elif ATS == "ashby":
             r = call("POST", "https://jobs.ashbyhq.com/api/non-user-graphql?op=ApiJobPosting", json={
                 "operationName": "ApiJobPosting", "query": ASHBY_JOB_QUERY,
-                "variables": {"organizationHostedJobsPageName": token, "jobPostingId": ext}})
+                "variables": {"organizationHostedJobsPageName": unquote(token), "jobPostingId": ext}})
             if r is None or r.status_code == 429 or r.status_code >= 500:
                 return {**base, "key": f"form:{ATS}:{token}:{ext}:err{int(time.time())}", "error": "rate_limited_or_unavailable"}
             posting = (r.json().get("data") or {}).get("jobPosting")
